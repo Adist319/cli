@@ -118,6 +118,64 @@ pub fn validate_safe_dir_path(dir: &str) -> Result<PathBuf, GwsError> {
     Ok(canonical)
 }
 
+/// Validates that `path` is a safe file for reading (e.g. `--attachment`).
+///
+/// Rejects absolute paths, `../` traversal, symlinks resolving outside CWD,
+/// control characters, and non-regular files (directories, pipes, etc.).
+/// The path must resolve to an existing regular file under the current
+/// working directory.
+///
+/// Returns the canonicalized path on success.
+#[allow(dead_code)] // will be used by `gmail +send --attachment` (Task 4)
+pub fn validate_safe_file_read_path(path: &str) -> Result<PathBuf, GwsError> {
+    reject_control_chars(path, "--attachment")?;
+
+    let p = Path::new(path);
+
+    if p.is_absolute() {
+        return Err(GwsError::Validation(format!(
+            "--attachment must be a relative path, got absolute path '{}'",
+            path
+        )));
+    }
+
+    let cwd = std::env::current_dir()
+        .map_err(|e| GwsError::Validation(format!("Failed to determine current directory: {e}")))?;
+    let resolved = cwd.join(p);
+
+    let canonical = resolved.canonicalize().map_err(|e| {
+        GwsError::Validation(format!(
+            "--attachment file not found or unreadable '{}': {e}",
+            path
+        ))
+    })?;
+
+    let canonical_cwd = cwd.canonicalize().map_err(|e| {
+        GwsError::Validation(format!("Failed to canonicalize current directory: {e}"))
+    })?;
+
+    if !canonical.starts_with(&canonical_cwd) {
+        return Err(GwsError::Validation(format!(
+            "--attachment '{}' resolves to '{}' which is outside the current directory",
+            path,
+            canonical.display()
+        )));
+    }
+
+    // Reject anything that is not a regular file (directories, pipes, etc.).
+    let meta = std::fs::metadata(&canonical).map_err(|e| {
+        GwsError::Validation(format!("Failed to read metadata for '{}': {e}", path))
+    })?;
+    if !meta.is_file() {
+        return Err(GwsError::Validation(format!(
+            "--attachment '{}' is not a file",
+            path
+        )));
+    }
+
+    Ok(canonical)
+}
+
 /// Rejects strings containing null bytes or ASCII control characters
 /// (including DEL, 0x7F).
 fn reject_control_chars(value: &str, flag_name: &str) -> Result<(), GwsError> {
@@ -565,5 +623,137 @@ mod tests {
     #[test]
     fn test_validate_api_identifier_empty() {
         assert!(validate_api_identifier("").is_err());
+    }
+
+    // --- validate_safe_file_read_path ---
+
+    #[test]
+    #[serial]
+    fn test_file_read_path_valid_file() {
+        let dir = tempdir().unwrap();
+        let canonical_dir = dir.path().canonicalize().unwrap();
+        let file_path = canonical_dir.join("report.pdf");
+        fs::write(&file_path, b"fake pdf content").unwrap();
+
+        let saved_cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&canonical_dir).unwrap();
+
+        let result = validate_safe_file_read_path("report.pdf");
+        std::env::set_current_dir(&saved_cwd).unwrap();
+
+        assert!(result.is_ok(), "expected Ok, got: {result:?}");
+        assert!(result.unwrap().ends_with("report.pdf"));
+    }
+
+    #[test]
+    #[serial]
+    fn test_file_read_path_nested_file() {
+        let dir = tempdir().unwrap();
+        let canonical_dir = dir.path().canonicalize().unwrap();
+        let sub = canonical_dir.join("docs");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("file.txt"), b"content").unwrap();
+
+        let saved_cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&canonical_dir).unwrap();
+
+        let result = validate_safe_file_read_path("docs/file.txt");
+        std::env::set_current_dir(&saved_cwd).unwrap();
+
+        assert!(result.is_ok(), "expected Ok, got: {result:?}");
+    }
+
+    #[test]
+    fn test_file_read_path_rejects_absolute() {
+        assert!(validate_safe_file_read_path("/etc/passwd").is_err());
+        let err = validate_safe_file_read_path("/etc/passwd").unwrap_err();
+        assert!(err.to_string().contains("relative path"), "got: {err}");
+    }
+
+    #[test]
+    #[serial]
+    fn test_file_read_path_rejects_traversal() {
+        let dir = tempdir().unwrap();
+        let canonical_dir = dir.path().canonicalize().unwrap();
+
+        // Create a nested CWD so "../secret.txt" escapes to parent
+        let nested = canonical_dir.join("sub");
+        fs::create_dir(&nested).unwrap();
+        // Place a file in the parent (outside nested CWD)
+        fs::write(canonical_dir.join("secret.txt"), b"secret").unwrap();
+
+        let saved_cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&nested).unwrap();
+
+        let result = validate_safe_file_read_path("../secret.txt");
+        std::env::set_current_dir(&saved_cwd).unwrap();
+
+        assert!(result.is_err());
+        let msg = result.unwrap_err().to_string();
+        assert!(msg.contains("outside the current directory"), "got: {msg}");
+    }
+
+    #[test]
+    fn test_file_read_path_rejects_control_chars() {
+        assert!(validate_safe_file_read_path("file\0name.pdf").is_err());
+        assert!(validate_safe_file_read_path("file\x01name.pdf").is_err());
+    }
+
+    #[test]
+    #[serial]
+    fn test_file_read_path_rejects_nonexistent() {
+        let dir = tempdir().unwrap();
+        let canonical_dir = dir.path().canonicalize().unwrap();
+        let saved_cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&canonical_dir).unwrap();
+
+        let result = validate_safe_file_read_path("nonexistent.pdf");
+        std::env::set_current_dir(&saved_cwd).unwrap();
+
+        assert!(result.is_err());
+        let msg = result.unwrap_err().to_string();
+        assert!(msg.contains("not found") || msg.contains("resolve"), "got: {msg}");
+    }
+
+    #[test]
+    #[serial]
+    fn test_file_read_path_rejects_directory() {
+        let dir = tempdir().unwrap();
+        let canonical_dir = dir.path().canonicalize().unwrap();
+        let sub = canonical_dir.join("subdir");
+        fs::create_dir(&sub).unwrap();
+
+        let saved_cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&canonical_dir).unwrap();
+
+        let result = validate_safe_file_read_path("subdir");
+        std::env::set_current_dir(&saved_cwd).unwrap();
+
+        assert!(result.is_err());
+        let msg = result.unwrap_err().to_string();
+        assert!(msg.contains("is not a file"), "got: {msg}");
+    }
+
+    #[test]
+    #[serial]
+    fn test_file_read_path_rejects_symlink_traversal() {
+        let dir = tempdir().unwrap();
+        let canonical_dir = dir.path().canonicalize().unwrap();
+
+        let symlink_path = canonical_dir.join("sneaky_link.pdf");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc/passwd", &symlink_path).unwrap();
+        #[cfg(windows)]
+        return; // Skip on Windows
+
+        let saved_cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&canonical_dir).unwrap();
+
+        let result = validate_safe_file_read_path("sneaky_link.pdf");
+        std::env::set_current_dir(&saved_cwd).unwrap();
+
+        assert!(result.is_err());
+        let msg = result.unwrap_err().to_string();
+        assert!(msg.contains("outside the current directory"), "got: {msg}");
     }
 }
