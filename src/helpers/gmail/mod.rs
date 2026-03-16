@@ -592,7 +592,6 @@ impl MessageBuilder<'_> {
     /// compatibility. Otherwise produces a `multipart/mixed` message where
     /// the first part is the text (or HTML) body and subsequent parts are
     /// base64-encoded file attachments.
-    #[allow(dead_code)] // wired up in Task 4
     pub fn build_with_attachments(&self, body: &str, attachments: &[Attachment]) -> String {
         if attachments.is_empty() {
             return self.build(body);
@@ -696,7 +695,6 @@ pub(super) fn parse_optional_trimmed(matches: &ArgMatches, name: &str) -> Option
 /// `build_with_attachments()` applies `sanitize_header_value()` as
 /// defense-in-depth (strips CR/LF) and a `debug_assert!` validates the
 /// token format to catch misuse during development.
-#[allow(dead_code)]
 pub(super) struct Attachment {
     /// The filename to display in the email (e.g. "report.pdf").
     pub filename: String,
@@ -709,7 +707,6 @@ pub(super) struct Attachment {
 
 /// Infer MIME type from a file path's extension, defaulting to
 /// `application/octet-stream` for unknown or missing extensions.
-#[allow(dead_code)]
 pub(super) fn mime_for_attachment(path: &str) -> &'static str {
     let ext = std::path::Path::new(path)
         .extension()
@@ -737,6 +734,41 @@ pub(super) fn mime_for_attachment(path: &str) -> &'static str {
         "zip" => "application/zip",
         _ => "application/octet-stream",
     }
+}
+
+/// Read attachment files from disk, validate paths, and return Attachment structs.
+///
+/// The displayed filename in the email is derived from the user-supplied path
+/// (not the canonicalized path), so symlinks preserve the user's chosen name.
+/// File bytes are read from the canonicalized path for security.
+pub(super) fn load_attachments(paths: &[String]) -> Result<Vec<Attachment>, GwsError> {
+    paths
+        .iter()
+        .map(|path| {
+            let canonical = crate::validate::validate_safe_file_read_path(path)?;
+
+            let content = std::fs::read(&canonical).map_err(|e| {
+                GwsError::Validation(format!("Failed to read attachment '{}': {e}", path))
+            })?;
+
+            // Use the original user-supplied path's basename as the email
+            // attachment name. If the user passes "latest.pdf" (a symlink to
+            // "reports/2026-q1.pdf"), the email should show "latest.pdf".
+            let filename = std::path::Path::new(path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("attachment")
+                .to_string();
+
+            let mime_type = mime_for_attachment(path).to_string();
+
+            Ok(Attachment {
+                filename,
+                mime_type,
+                content,
+            })
+        })
+        .collect()
 }
 
 pub(super) fn resolve_send_method(
@@ -873,6 +905,13 @@ impl Helper for GmailHelper {
                         .action(ArgAction::SetTrue),
                 )
                 .arg(
+                    Arg::new("attachment")
+                        .long("attachment")
+                        .help("Path to file to attach (can be specified multiple times)")
+                        .action(ArgAction::Append)
+                        .value_name("PATH"),
+                )
+                .arg(
                     Arg::new("dry-run")
                         .long("dry-run")
                         .help("Show the request that would be sent without executing it")
@@ -885,10 +924,13 @@ EXAMPLES:
   gws gmail +send --to alice@example.com --subject 'Hello' --body 'Hi!' --cc bob@example.com
   gws gmail +send --to alice@example.com --subject 'Hello' --body 'Hi!' --bcc secret@example.com
   gws gmail +send --to alice@example.com --subject 'Hello' --body '<b>Bold</b> text' --html
+  gws gmail +send --to alice@example.com --subject 'Report' --body 'See attached.' --attachment ./report.pdf
+  gws gmail +send --to alice@example.com --subject 'Docs' --body 'Files attached.' --attachment a.pdf --attachment b.pdf
 
 TIPS:
   Handles RFC 2822 formatting and base64 encoding automatically.
-  For attachments, use the raw API instead: gws gmail users messages send --json '...'",
+  File attachments are read from disk — MIME type is auto-detected from extension.
+  Attachment paths must be relative to the current directory.",
                 ),
         );
 

@@ -6,6 +6,10 @@ pub(super) async fn handle_send(
 ) -> Result<(), GwsError> {
     let config = parse_send_args(matches);
 
+    let attachments = super::load_attachments(&config.attachment_paths)?;
+
+    // build_with_attachments delegates to build() when attachments is empty,
+    // so a single code path handles both cases.
     let raw = MessageBuilder {
         to: &config.to,
         subject: &config.subject,
@@ -15,7 +19,7 @@ pub(super) async fn handle_send(
         threading: None,
         html: config.html,
     }
-    .build(&config.body);
+    .build_with_attachments(&config.body, &attachments);
 
     super::send_raw_email(doc, matches, &raw, None, None).await
 }
@@ -27,6 +31,7 @@ pub(super) struct SendConfig {
     pub cc: Option<String>,
     pub bcc: Option<String>,
     pub html: bool,
+    pub attachment_paths: Vec<String>,
 }
 
 fn parse_send_args(matches: &ArgMatches) -> SendConfig {
@@ -37,6 +42,10 @@ fn parse_send_args(matches: &ArgMatches) -> SendConfig {
         cc: parse_optional_trimmed(matches, "cc"),
         bcc: parse_optional_trimmed(matches, "bcc"),
         html: matches.get_flag("html"),
+        attachment_paths: matches
+            .get_many::<String>("attachment")
+            .map(|vals| vals.map(|s| s.to_string()).collect())
+            .unwrap_or_default(),
     }
 }
 
@@ -51,7 +60,13 @@ mod tests {
             .arg(Arg::new("body").long("body"))
             .arg(Arg::new("cc").long("cc"))
             .arg(Arg::new("bcc").long("bcc"))
-            .arg(Arg::new("html").long("html").action(ArgAction::SetTrue));
+            .arg(Arg::new("html").long("html").action(ArgAction::SetTrue))
+            .arg(
+                Arg::new("attachment")
+                    .long("attachment")
+                    .action(ArgAction::Append)
+                    .value_name("PATH"),
+            );
         cmd.try_get_matches_from(args).unwrap()
     }
 
@@ -157,5 +172,44 @@ mod tests {
         assert!(raw.contains("Content-Type: text/html; charset=utf-8"));
         assert!(raw.contains("To: bob@example.com"));
         assert!(raw.contains("<p>Hello <b>world</b></p>"));
+    }
+
+    #[test]
+    fn test_parse_send_args_no_attachments() {
+        let matches = make_matches_send(&[
+            "test",
+            "--to", "me@example.com",
+            "--subject", "Hi",
+            "--body", "Body",
+        ]);
+        let config = parse_send_args(&matches);
+        assert!(config.attachment_paths.is_empty());
+    }
+
+    #[test]
+    fn test_parse_send_args_single_attachment() {
+        let matches = make_matches_send(&[
+            "test",
+            "--to", "me@example.com",
+            "--subject", "Hi",
+            "--body", "Body",
+            "--attachment", "report.pdf",
+        ]);
+        let config = parse_send_args(&matches);
+        assert_eq!(config.attachment_paths, vec!["report.pdf"]);
+    }
+
+    #[test]
+    fn test_parse_send_args_multiple_attachments() {
+        let matches = make_matches_send(&[
+            "test",
+            "--to", "me@example.com",
+            "--subject", "Hi",
+            "--body", "Body",
+            "--attachment", "a.pdf",
+            "--attachment", "b.txt",
+        ]);
+        let config = parse_send_args(&matches);
+        assert_eq!(config.attachment_paths, vec!["a.pdf", "b.txt"]);
     }
 }

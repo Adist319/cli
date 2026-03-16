@@ -126,7 +126,6 @@ pub fn validate_safe_dir_path(dir: &str) -> Result<PathBuf, GwsError> {
 /// working directory.
 ///
 /// Returns the canonicalized path on success.
-#[allow(dead_code)] // will be used by `gmail +send --attachment` (Task 4)
 pub fn validate_safe_file_read_path(path: &str) -> Result<PathBuf, GwsError> {
     reject_control_chars(path, "--attachment")?;
 
