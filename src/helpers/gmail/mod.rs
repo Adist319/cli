@@ -2492,4 +2492,118 @@ mod tests {
         assert!(raw.contains("Content-Type: multipart/mixed"));
         assert!(raw.contains("filename=\"f.txt\""));
     }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_load_attachments_valid_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical_dir = dir.path().canonicalize().unwrap();
+        let file_path = canonical_dir.join("test.pdf");
+        std::fs::write(&file_path, b"pdf bytes").unwrap();
+
+        let saved_cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&canonical_dir).unwrap();
+
+        let result = load_attachments(&["test.pdf".to_string()]);
+        std::env::set_current_dir(&saved_cwd).unwrap();
+
+        let attachments = result.unwrap();
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].filename, "test.pdf");
+        assert_eq!(attachments[0].mime_type, "application/pdf");
+        assert_eq!(attachments[0].content, b"pdf bytes");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_load_attachments_multiple_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical_dir = dir.path().canonicalize().unwrap();
+        std::fs::write(canonical_dir.join("a.txt"), b"aaa").unwrap();
+        std::fs::write(canonical_dir.join("b.png"), b"png").unwrap();
+
+        let saved_cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&canonical_dir).unwrap();
+
+        let result = load_attachments(&["a.txt".to_string(), "b.png".to_string()]);
+        std::env::set_current_dir(&saved_cwd).unwrap();
+
+        let attachments = result.unwrap();
+        assert_eq!(attachments.len(), 2);
+        assert_eq!(attachments[0].mime_type, "text/plain");
+        assert_eq!(attachments[1].mime_type, "image/png");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_load_attachments_rejects_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical_dir = dir.path().canonicalize().unwrap();
+
+        let saved_cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&canonical_dir).unwrap();
+
+        let result = load_attachments(&["../../etc/passwd".to_string()]);
+        std::env::set_current_dir(&saved_cwd).unwrap();
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_load_attachments_rejects_absolute() {
+        let result = load_attachments(&["/etc/passwd".to_string()]);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_load_attachments_rejects_nonexistent() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical_dir = dir.path().canonicalize().unwrap();
+
+        let saved_cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&canonical_dir).unwrap();
+
+        let result = load_attachments(&["nonexistent.pdf".to_string()]);
+        std::env::set_current_dir(&saved_cwd).unwrap();
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_load_attachments_empty_vec() {
+        let result = load_attachments(&[]);
+        assert!(result.is_ok());
+        assert!(result.unwrap().is_empty());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_load_attachments_symlink_preserves_user_filename() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical_dir = dir.path().canonicalize().unwrap();
+
+        // Create a real file and a symlink to it (both inside CWD)
+        let real_file = canonical_dir.join("2026-q1.pdf");
+        std::fs::write(&real_file, b"quarterly report").unwrap();
+        let link_path = canonical_dir.join("latest.pdf");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_file, &link_path).unwrap();
+        #[cfg(windows)]
+        return; // Skip on Windows due to symlink privilege requirements
+
+        let saved_cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&canonical_dir).unwrap();
+
+        let result = load_attachments(&["latest.pdf".to_string()]);
+        std::env::set_current_dir(&saved_cwd).unwrap();
+
+        let attachments = result.unwrap();
+        assert_eq!(attachments.len(), 1);
+        // The email should show the user's chosen name, not the resolved target
+        assert_eq!(attachments[0].filename, "latest.pdf");
+        // But the content should come from the real file
+        assert_eq!(attachments[0].content, b"quarterly report");
+    }
 }
