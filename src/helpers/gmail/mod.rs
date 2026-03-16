@@ -523,8 +523,10 @@ pub(super) struct MessageBuilder<'a> {
 }
 
 impl MessageBuilder<'_> {
-    /// Build the complete RFC 2822 message (headers + blank line + body).
-    pub fn build(&self, body: &str) -> String {
+    /// Build the shared envelope headers (To, Subject, threading, From, Cc, Bcc).
+    /// The caller provides the Content-Type value that goes into the
+    /// `MIME-Version: 1.0 / Content-Type:` header pair.
+    fn build_envelope_headers(&self, content_type_value: &str) -> String {
         debug_assert!(
             !self.to.is_empty(),
             "MessageBuilder: `to` must not be empty"
@@ -533,8 +535,6 @@ impl MessageBuilder<'_> {
         let mut headers = format!(
             "To: {}\r\nSubject: {}",
             encode_address_header(&sanitize_header_value(self.to)),
-            // Sanitize first: stripping CRLF before encoding prevents injection
-            // in encoded-words.
             encode_header_value(&sanitize_header_value(self.subject)),
         );
 
@@ -546,13 +546,8 @@ impl MessageBuilder<'_> {
             ));
         }
 
-        let content_type = if self.html {
-            "text/html; charset=utf-8"
-        } else {
-            "text/plain; charset=utf-8"
-        };
         headers.push_str(&format!(
-            "\r\nMIME-Version: 1.0\r\nContent-Type: {content_type}"
+            "\r\nMIME-Version: 1.0\r\nContent-Type: {content_type_value}"
         ));
 
         if let Some(from) = self.from {
@@ -569,8 +564,6 @@ impl MessageBuilder<'_> {
             ));
         }
 
-        // The Gmail API reads the Bcc header to route to those recipients,
-        // then strips it before delivery.
         if let Some(bcc) = self.bcc {
             headers.push_str(&format!(
                 "\r\nBcc: {}",
@@ -578,7 +571,101 @@ impl MessageBuilder<'_> {
             ));
         }
 
+        headers
+    }
+
+    /// Build the complete RFC 2822 message (headers + blank line + body).
+    pub fn build(&self, body: &str) -> String {
+        let content_type = if self.html {
+            "text/html; charset=utf-8"
+        } else {
+            "text/plain; charset=utf-8"
+        };
+
+        let headers = self.build_envelope_headers(content_type);
         format!("{}\r\n\r\n{}", headers, body)
+    }
+
+    /// Build a multipart/mixed RFC 2822 message with file attachments.
+    ///
+    /// When `attachments` is empty, delegates to `build()` for backward
+    /// compatibility. Otherwise produces a `multipart/mixed` message where
+    /// the first part is the text (or HTML) body and subsequent parts are
+    /// base64-encoded file attachments.
+    #[allow(dead_code)] // wired up in Task 4
+    pub fn build_with_attachments(&self, body: &str, attachments: &[Attachment]) -> String {
+        if attachments.is_empty() {
+            return self.build(body);
+        }
+
+        use base64::engine::general_purpose::STANDARD;
+
+        let boundary = format!("gws_boundary_{:016x}", rand::random::<u64>());
+
+        let headers = self.build_envelope_headers(
+            &format!("multipart/mixed; boundary=\"{boundary}\""),
+        );
+
+        // --- Body part ---
+        let content_type = if self.html {
+            "text/html; charset=utf-8"
+        } else {
+            "text/plain; charset=utf-8"
+        };
+
+        let mut message = format!(
+            "{}\r\n\r\n--{}\r\nContent-Type: {}\r\n\r\n{}\r\n",
+            headers, boundary, content_type, body
+        );
+
+        // --- Attachment parts ---
+        for att in attachments {
+            // Sanitize filename: strip CR/LF and double quotes to prevent
+            // Content-Disposition header injection. Fall back to "attachment"
+            // if the result is empty (e.g., filename was all control chars).
+            let mut safe_filename: String = att
+                .filename
+                .chars()
+                .filter(|c| *c != '\r' && *c != '\n' && *c != '"')
+                .collect();
+            if safe_filename.is_empty() {
+                safe_filename = "attachment".to_string();
+            }
+
+            // Sanitize MIME type: load_attachments() only produces trusted
+            // static strings from mime_for_attachment(), but defense-in-depth
+            // strips CR/LF to prevent header injection if Attachment is
+            // constructed elsewhere. The debug_assert catches misuse in tests.
+            debug_assert!(
+                att.mime_type.chars().all(|c| !c.is_control() && c != '"' && c != ';'),
+                "Attachment mime_type must be a clean media-type token, got: {:?}",
+                att.mime_type
+            );
+            let safe_mime = sanitize_header_value(&att.mime_type);
+
+            // RFC 2045 requires base64 lines to be at most 76 characters.
+            let raw_b64 = STANDARD.encode(&att.content);
+            let folded: String = raw_b64
+                .as_bytes()
+                .chunks(76)
+                .map(|chunk| std::str::from_utf8(chunk).unwrap())
+                .collect::<Vec<_>>()
+                .join("\r\n");
+
+            message.push_str(&format!(
+                "--{}\r\n\
+                 Content-Type: {}; name=\"{}\"\r\n\
+                 Content-Transfer-Encoding: base64\r\n\
+                 Content-Disposition: attachment; filename=\"{}\"\r\n\
+                 \r\n\
+                 {}\r\n",
+                boundary, safe_mime, safe_filename, safe_filename, folded
+            ));
+        }
+
+        // --- Closing boundary ---
+        message.push_str(&format!("--{}--\r\n", boundary));
+        message
     }
 }
 
@@ -2043,5 +2130,324 @@ mod tests {
     fn test_mime_for_attachment_case_insensitive() {
         assert_eq!(mime_for_attachment("PHOTO.PNG"), "image/png");
         assert_eq!(mime_for_attachment("report.PDF"), "application/pdf");
+    }
+
+    #[test]
+    fn test_build_with_attachments_single_file() {
+        let attachment = Attachment {
+            filename: "report.pdf".to_string(),
+            mime_type: "application/pdf".to_string(),
+            content: b"fake pdf bytes".to_vec(),
+        };
+
+        let raw = MessageBuilder {
+            to: "alice@example.com",
+            subject: "Report",
+            from: None,
+            cc: None,
+            bcc: None,
+            threading: None,
+            html: false,
+        }
+        .build_with_attachments("See attached.", &[attachment]);
+
+        // Headers
+        assert!(raw.contains("To: alice@example.com"));
+        assert!(raw.contains("Subject: Report"));
+        assert!(raw.contains("MIME-Version: 1.0"));
+        assert!(raw.contains("Content-Type: multipart/mixed; boundary="));
+
+        // Text body part
+        assert!(raw.contains("Content-Type: text/plain; charset=utf-8"));
+        assert!(raw.contains("See attached."));
+
+        // Attachment part
+        assert!(raw.contains("Content-Type: application/pdf"));
+        assert!(raw.contains("Content-Transfer-Encoding: base64"));
+        assert!(raw.contains("Content-Disposition: attachment; filename=\"report.pdf\""));
+        // base64 of "fake pdf bytes"
+        use base64::engine::general_purpose::STANDARD;
+        let expected_b64 = STANDARD.encode(b"fake pdf bytes");
+        assert!(raw.contains(&expected_b64));
+
+        // Closing boundary
+        let boundary_start = raw.find("boundary=\"").unwrap() + 10;
+        let boundary_end = raw[boundary_start..].find('"').unwrap() + boundary_start;
+        let boundary = &raw[boundary_start..boundary_end];
+        assert!(raw.contains(&format!("--{}--", boundary)));
+    }
+
+    #[test]
+    fn test_build_with_attachments_multiple_files() {
+        let attachments = vec![
+            Attachment {
+                filename: "a.txt".to_string(),
+                mime_type: "text/plain".to_string(),
+                content: b"aaa".to_vec(),
+            },
+            Attachment {
+                filename: "b.pdf".to_string(),
+                mime_type: "application/pdf".to_string(),
+                content: b"bbb".to_vec(),
+            },
+        ];
+
+        let raw = MessageBuilder {
+            to: "bob@example.com",
+            subject: "Files",
+            from: None,
+            cc: None,
+            bcc: None,
+            threading: None,
+            html: false,
+        }
+        .build_with_attachments("Two files.", &attachments);
+
+        assert!(raw.contains("filename=\"a.txt\""));
+        assert!(raw.contains("filename=\"b.pdf\""));
+        // Both attachment contents should be base64-encoded
+        use base64::engine::general_purpose::STANDARD;
+        assert!(raw.contains(&STANDARD.encode(b"aaa")));
+        assert!(raw.contains(&STANDARD.encode(b"bbb")));
+    }
+
+    #[test]
+    fn test_build_with_attachments_html_body() {
+        let attachment = Attachment {
+            filename: "img.png".to_string(),
+            mime_type: "image/png".to_string(),
+            content: b"\x89PNG".to_vec(),
+        };
+
+        let raw = MessageBuilder {
+            to: "carol@example.com",
+            subject: "HTML with attachment",
+            from: None,
+            cc: None,
+            bcc: None,
+            threading: None,
+            html: true,
+        }
+        .build_with_attachments("<p>See attached image.</p>", &[attachment]);
+
+        assert!(raw.contains("Content-Type: text/html; charset=utf-8"));
+        assert!(raw.contains("<p>See attached image.</p>"));
+        assert!(raw.contains("filename=\"img.png\""));
+    }
+
+    #[test]
+    fn test_build_with_attachments_preserves_cc_bcc() {
+        let attachment = Attachment {
+            filename: "f.txt".to_string(),
+            mime_type: "text/plain".to_string(),
+            content: b"x".to_vec(),
+        };
+
+        let raw = MessageBuilder {
+            to: "alice@example.com",
+            subject: "Test",
+            from: Some("sender@example.com"),
+            cc: Some("cc@example.com"),
+            bcc: Some("bcc@example.com"),
+            threading: None,
+            html: false,
+        }
+        .build_with_attachments("body", &[attachment]);
+
+        assert!(raw.contains("From: sender@example.com"));
+        assert!(raw.contains("Cc: cc@example.com"));
+        assert!(raw.contains("Bcc: bcc@example.com"));
+    }
+
+    #[test]
+    fn test_build_with_attachments_empty_falls_back_to_simple() {
+        let simple = MessageBuilder {
+            to: "alice@example.com",
+            subject: "No attachment",
+            from: None,
+            cc: None,
+            bcc: None,
+            threading: None,
+            html: false,
+        }
+        .build("Hello");
+
+        let with_empty = MessageBuilder {
+            to: "alice@example.com",
+            subject: "No attachment",
+            from: None,
+            cc: None,
+            bcc: None,
+            threading: None,
+            html: false,
+        }
+        .build_with_attachments("Hello", &[]);
+
+        assert_eq!(simple, with_empty);
+    }
+
+    #[test]
+    fn test_build_with_attachments_base64_line_folding() {
+        // Create content larger than 76 base64 chars (57 raw bytes = 76 b64 chars)
+        let large_content = vec![0xABu8; 120]; // 120 bytes -> 160 base64 chars -> must fold
+        let attachment = Attachment {
+            filename: "big.bin".to_string(),
+            mime_type: "application/octet-stream".to_string(),
+            content: large_content,
+        };
+
+        let raw = MessageBuilder {
+            to: "alice@example.com",
+            subject: "Big file",
+            from: None,
+            cc: None,
+            bcc: None,
+            threading: None,
+            html: false,
+        }
+        .build_with_attachments("See attached.", &[attachment]);
+
+        // Find the base64 block (after the blank line following attachment headers).
+        let disp_pos = raw.find("Content-Disposition: attachment").unwrap();
+        let b64_start = disp_pos + raw[disp_pos..].find("\r\n\r\n").unwrap() + 4;
+        let b64_end = b64_start + raw[b64_start..].find("\r\n--").unwrap();
+        let b64_block = &raw[b64_start..b64_end];
+
+        // Every line in the base64 block must be <= 76 chars
+        for line in b64_block.split("\r\n") {
+            assert!(
+                line.len() <= 76,
+                "base64 line exceeds 76 chars (got {}): {:?}",
+                line.len(),
+                line
+            );
+        }
+    }
+
+    #[test]
+    fn test_build_with_attachments_sanitizes_filename_crlf_injection() {
+        let attachment = Attachment {
+            filename: "evil\r\nHeader-Injection: true".to_string(),
+            mime_type: "text/plain".to_string(),
+            content: b"data".to_vec(),
+        };
+
+        let raw = MessageBuilder {
+            to: "alice@example.com",
+            subject: "Test",
+            from: None,
+            cc: None,
+            bcc: None,
+            threading: None,
+            html: false,
+        }
+        .build_with_attachments("body", &[attachment]);
+
+        // The actual security concern is CRLF injection — the \r\n must be
+        // stripped so "Header-Injection: true" cannot appear as a separate
+        // MIME header line. After sanitization the filename becomes
+        // "evilHeader-Injection: true" (harmless inside a quoted string).
+        assert!(
+            !raw.contains("\r\nHeader-Injection:"),
+            "CRLF injection detected in Content-Disposition"
+        );
+        assert!(raw.contains(
+            "Content-Disposition: attachment; filename=\"evilHeader-Injection: true\""
+        ));
+    }
+
+    #[test]
+    fn test_build_with_attachments_sanitizes_filename_double_quotes() {
+        let attachment = Attachment {
+            filename: "file\"name\".txt".to_string(),
+            mime_type: "text/plain".to_string(),
+            content: b"data".to_vec(),
+        };
+
+        let raw = MessageBuilder {
+            to: "alice@example.com",
+            subject: "Test",
+            from: None,
+            cc: None,
+            bcc: None,
+            threading: None,
+            html: false,
+        }
+        .build_with_attachments("body", &[attachment]);
+
+        // Double quotes stripped — filename value must not contain unescaped quotes
+        assert!(raw.contains("filename=\"filename.txt\""));
+    }
+
+    #[test]
+    fn test_build_with_attachments_empty_filename_fallback() {
+        let attachment = Attachment {
+            filename: "\r\n\"".to_string(), // all stripped -> empty
+            mime_type: "text/plain".to_string(),
+            content: b"data".to_vec(),
+        };
+
+        let raw = MessageBuilder {
+            to: "alice@example.com",
+            subject: "Test",
+            from: None,
+            cc: None,
+            bcc: None,
+            threading: None,
+            html: false,
+        }
+        .build_with_attachments("body", &[attachment]);
+
+        // When all filename characters are stripped, fall back to "attachment"
+        assert!(raw.contains("filename=\"attachment\""));
+    }
+
+    #[test]
+    #[should_panic(expected = "clean media-type token")]
+    fn test_build_with_attachments_rejects_bad_mime_type_in_debug() {
+        let attachment = Attachment {
+            filename: "file.txt".to_string(),
+            mime_type: "text/plain\r\nEvil-Header: injected".to_string(),
+            content: b"data".to_vec(),
+        };
+
+        MessageBuilder {
+            to: "alice@example.com",
+            subject: "Test",
+            from: None,
+            cc: None,
+            bcc: None,
+            threading: None,
+            html: false,
+        }
+        .build_with_attachments("body", &[attachment]);
+    }
+
+    #[test]
+    fn test_build_with_attachments_with_threading() {
+        let attachment = Attachment {
+            filename: "f.txt".to_string(),
+            mime_type: "text/plain".to_string(),
+            content: b"x".to_vec(),
+        };
+
+        let raw = MessageBuilder {
+            to: "alice@example.com",
+            subject: "Re: Thread test",
+            from: None,
+            cc: None,
+            bcc: None,
+            threading: Some(ThreadingHeaders {
+                in_reply_to: "<msg-123@example.com>",
+                references: "<msg-100@example.com> <msg-123@example.com>",
+            }),
+            html: false,
+        }
+        .build_with_attachments("reply body", &[attachment]);
+
+        assert!(raw.contains("In-Reply-To: <msg-123@example.com>"));
+        assert!(raw.contains("References: <msg-100@example.com> <msg-123@example.com>"));
+        assert!(raw.contains("Content-Type: multipart/mixed"));
+        assert!(raw.contains("filename=\"f.txt\""));
     }
 }
