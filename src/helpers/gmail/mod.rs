@@ -601,6 +601,57 @@ pub(super) fn parse_optional_trimmed(matches: &ArgMatches, name: &str) -> Option
         .filter(|s| !s.is_empty())
 }
 
+/// A file attachment to include in an outgoing email.
+///
+/// **Safety contract:** `mime_type` must be an RFC 2045 media-type token
+/// (e.g. `"application/pdf"`). In production it is always populated by
+/// `mime_for_attachment()` which returns only static string literals.
+/// `build_with_attachments()` applies `sanitize_header_value()` as
+/// defense-in-depth (strips CR/LF) and a `debug_assert!` validates the
+/// token format to catch misuse during development.
+#[allow(dead_code)]
+pub(super) struct Attachment {
+    /// The filename to display in the email (e.g. "report.pdf").
+    pub filename: String,
+    /// MIME type — must be a valid RFC 2045 media-type token.
+    /// Only set via `mime_for_attachment()` in production.
+    pub mime_type: String,
+    /// The raw file contents.
+    pub content: Vec<u8>,
+}
+
+/// Infer MIME type from a file path's extension, defaulting to
+/// `application/octet-stream` for unknown or missing extensions.
+#[allow(dead_code)]
+pub(super) fn mime_for_attachment(path: &str) -> &'static str {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+
+    match ext.to_lowercase().as_str() {
+        "md" | "markdown" => "text/markdown",
+        "html" | "htm" => "text/html",
+        "txt" => "text/plain",
+        "csv" => "text/csv",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
+
 pub(super) fn resolve_send_method(
     doc: &crate::discovery::RestDescription,
 ) -> Result<&crate::discovery::RestMethod, GwsError> {
@@ -1937,5 +1988,60 @@ mod tests {
             "<strong class=\"gmail_sendername\" dir=\"auto\">alice@example.com</strong> \
              <span dir=\"auto\">&lt;<a href=\"mailto:alice@example.com\">alice@example.com</a>&gt;</span>"
         );
+    }
+
+    #[test]
+    fn test_mime_for_attachment_known_types() {
+        assert_eq!(mime_for_attachment("readme.md"), "text/markdown");
+        assert_eq!(mime_for_attachment("readme.markdown"), "text/markdown");
+        assert_eq!(mime_for_attachment("report.pdf"), "application/pdf");
+        assert_eq!(mime_for_attachment("photo.png"), "image/png");
+        assert_eq!(mime_for_attachment("photo.jpg"), "image/jpeg");
+        assert_eq!(mime_for_attachment("photo.jpeg"), "image/jpeg");
+        assert_eq!(mime_for_attachment("doc.html"), "text/html");
+        assert_eq!(mime_for_attachment("notes.txt"), "text/plain");
+        assert_eq!(mime_for_attachment("data.csv"), "text/csv");
+        assert_eq!(mime_for_attachment("data.json"), "application/json");
+        assert_eq!(mime_for_attachment("data.xml"), "application/xml");
+        assert_eq!(mime_for_attachment("image.gif"), "image/gif");
+        assert_eq!(mime_for_attachment("image.svg"), "image/svg+xml");
+        assert_eq!(
+            mime_for_attachment("doc.docx"),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        );
+        assert_eq!(
+            mime_for_attachment("sheet.xlsx"),
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        );
+        assert_eq!(
+            mime_for_attachment("slides.pptx"),
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        );
+        assert_eq!(mime_for_attachment("old.doc"), "application/msword");
+        assert_eq!(mime_for_attachment("old.xls"), "application/vnd.ms-excel");
+        assert_eq!(
+            mime_for_attachment("old.ppt"),
+            "application/vnd.ms-powerpoint"
+        );
+        assert_eq!(mime_for_attachment("archive.zip"), "application/zip");
+    }
+
+    #[test]
+    fn test_mime_for_attachment_unknown_extension() {
+        assert_eq!(
+            mime_for_attachment("binary.xyz"),
+            "application/octet-stream"
+        );
+    }
+
+    #[test]
+    fn test_mime_for_attachment_no_extension() {
+        assert_eq!(mime_for_attachment("Makefile"), "application/octet-stream");
+    }
+
+    #[test]
+    fn test_mime_for_attachment_case_insensitive() {
+        assert_eq!(mime_for_attachment("PHOTO.PNG"), "image/png");
+        assert_eq!(mime_for_attachment("report.PDF"), "application/pdf");
     }
 }
